@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+<meta name="theme-color" content="#000000"/>
+<title>Genesis Engine - Solaris (Hand Control)</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%; min-height: 100%;
+    background: #000; overflow: hidden;
+    font-family: Inter, Arial, sans-serif;
+    overscroll-behavior: none;
+  }
+  canvas {
+    width: 100%; height: 100%; display: block;
+    position: fixed; inset: 0; z-index: 1;
+    touch-action: none;
+  }
+  .overlay {
+    position: fixed; top: max(12px, env(safe-area-inset-top));
+    left: 12px; right: 12px; color: white;
+    text-shadow: 0 0 5px #000; pointer-events: none;
+    opacity: .96; z-index: 10;
+  }
+  .overlay h1 { font-size: clamp(18px, 4vw, 24px); font-weight: 500; }
+  .overlay p {
+    display: inline-block; max-width: min(90vw, 520px);
+    margin-top: 6px; padding: 6px 9px; border-radius: 8px;
+    color: #ffca80; background: rgba(0,0,0,.48);
+    font-size: 12px; line-height: 1.4; font-weight: 400;
+  }
+  #webcam-container {
+    position: fixed;
+    right: max(10px, env(safe-area-inset-right));
+    bottom: max(10px, env(safe-area-inset-bottom));
+    width: clamp(112px, 28vw, 190px);
+    aspect-ratio: 4 / 3; height: auto;
+    border-radius: 10px; overflow: hidden;
+    border: 2px solid rgba(255,166,0,.65);
+    z-index: 10; background: #080808;
+    box-shadow: 0 2px 16px rgba(0,0,0,.45);
+  }
+  #webcam { width: 100%; height: 100%; object-fit: cover; display: block; transform: scaleX(-1); }
+  #loading {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: min(88vw, 560px); padding: 14px 16px;
+    color: #ffb14a; background: rgba(0,0,0,.72);
+    border: 1px solid rgba(255,166,0,.35); border-radius: 12px;
+    font-size: 14px; line-height: 1.5; text-align: center;
+    z-index: 20; letter-spacing: .2px;
+  }
+  #retry-button {
+    display: none; position: fixed; z-index: 30;
+    left: 50%; top: calc(50% + 76px); transform: translateX(-50%);
+    border: 1px solid #ffad42; border-radius: 999px;
+    padding: 11px 18px; background: #211306; color: #ffe0b3;
+    font: 600 14px Inter, Arial, sans-serif;
+    box-shadow: 0 3px 18px rgba(0,0,0,.4);
+    cursor: pointer; touch-action: manipulation;
+  }
+  #retry-button:disabled { opacity: .6; }
+  @media (max-width: 480px) {
+    .overlay { top: max(9px, env(safe-area-inset-top)); left: 9px; right: 9px; }
+    .overlay p { max-width: calc(100vw - 18px); font-size: 11px; }
+  }
+</style>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;500&display=swap" rel="stylesheet">
+</head>
+<body>
+
+<div class="overlay">
+  <h1>Solaris: Hand Control</h1>
+  <p id="status">Preparing camera and hand tracking…</p>
+</div>
+
+<div id="loading">Preparing your camera… Please allow camera access when Chrome asks.</div>
+<button id="retry-button" type="button">Retry camera and hand tracking</button>
+
+<!-- Webcam Container -->
+<div id="webcam-container">
+  <video id="webcam" autoplay playsinline muted></video>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.162.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.162.0/examples/jsm/",
+    "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/+esm"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+import { AfterimagePass } from 'three/addons/postprocessing/AfterimagePass.js';
+import { HandLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
+
+// --- 1. SETUP SCENE ---
+const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || window.matchMedia('(max-width: 800px)').matches;
+const isLowPower = isMobile || (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4) || (navigator.deviceMemory && navigator.deviceMemory <= 4);
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ antialias: !isLowPower, alpha: false, powerPreference: 'high-performance' });
+} catch (error) {
+  const loading = document.getElementById('loading');
+  if (loading) loading.textContent = 'This device could not start WebGL graphics. Update Chrome and enable hardware acceleration, then reload.';
+  throw error;
+}
+const DPR = Math.min(window.devicePixelRatio || 1, isLowPower ? 1.35 : 2);
+renderer.setPixelRatio(DPR);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x000000, 1);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 3000);
+
+// Default Camera Position
+let camRadius = 80;
+let camTheta = 0;
+let camPhi = Math.PI / 2;
+camera.position.set(0, 0, camRadius);
+camera.lookAt(0, 0, 0);
+
+// COLORS & SHADERS (Same as original)
+const COLORS = {
+  core:   new THREE.Color(1.00, 0.90, 0.70),
+  shell:  new THREE.Color(1.00, 0.55, 0.10),
+  diskA:  new THREE.Color(1.00, 0.65, 0.10),
+  diskB:  new THREE.Color(0.98, 0.25, 0.08),
+  ring:   new THREE.Color(1.00, 0.50, 0.18),
+  emberA: new THREE.Color(1.00, 0.95, 0.80),
+  emberB: new THREE.Color(1.00, 0.55, 0.05),
+  prominence: new THREE.Color(1.00, 0.65, 0.10)
+};
+
+const noiseFunctions = /* glsl */`
+  vec3 mod289(vec3 x){return x - floor(x*(1.0/289.0))*289.0;}
+  vec4 mod289(vec4 x){return x - floor(x*(1.0/289.0))*289.0;}
+  vec4 permute(vec4 x){return mod289(((x*34.0)+1.0)*x);}
+  vec4 taylorInvSqrt(vec4 r){return 1.79284291400159 - 0.85373472095314 * r;}
+  float snoise(vec3 v){
+    const vec2 C=vec2(1.0/6.0,1.0/3.0);
+    const vec4 D=vec4(0.0,0.5,1.0,2.0);
+    vec3 i=floor(v+dot(v,C.yyy));
+    vec3 x0=v-i+dot(i,C.xxx);
+    vec3 g=step(x0.yzx,x0.xyz);
+    vec3 l=1.0-g;
+    vec3 i1=min(g.xyz,l.zxy);
+    vec3 i2=max(g.xyz,l.zxy);
+    vec3 x1=x0-i1+C.xxx;
+    vec3 x2=x0-i2+C.yyy;
+    vec3 x3=x0-D.yyy;
+    i=mod289(i);
+    vec4 p=permute(permute(permute(i.z+vec4(0.0,i1.z,i2.z,1.0))+i.y+vec4(0.0,i1.y,i2.y,1.0))+i.x+vec4(0.0,i1.x,i2.x,1.0));
+    float n_=0.142857142857;
+    vec3 ns=n_*D.wyz-D.xzx;
+    vec4 j=p-49.0*floor(p*ns.z*ns.z);
+    vec4 x_=floor(j*ns.z);
+    vec4 y_=floor(j-7.0*x_);
+    vec4 x=x_*ns.x+ns.yyyy;
+    vec4 y=y_*ns.x+ns.yyyy;
+    vec4 h=1.0-abs(x)-abs(y);
+    vec4 b0=vec4(x.xy,y.xy); vec4 b1=vec4(x.zw,y.zw);
+    vec4 s0=floor(b0)*2.0+1.0; vec4 s1=floor(b1)*2.0+1.0;
+    vec4 sh=-step(h,vec4(0.0));
+    vec4 a0=b0.xzyw+s0.xzyw*sh.xxyy; vec4 a1=b1.xzyw+s1.xzyw*sh.zzww;
+    vec3 p0=vec3(a0.xy,h.x); vec3 p1=vec3(a0.zw,h.y); vec3 p2=vec3(a1.xy,h.z); vec3 p3=vec3(a1.zw,h.w);
+    vec4 norm=taylorInvSqrt(vec4(dot(p0,p0),dot(p1,p1),dot(p2,p2),dot(p3,p3)));
+    p0*=norm.x; p1*=norm.y; p2*=norm.z; p3*=norm.w;
+    vec4 m=max(0.6-vec4(dot(x0,x0),dot(x1,x1),dot(x2,x2),dot(x3,x3)),0.0);
+    m=m*m;
+    return 42.0*dot(m*m,vec4(dot(p0,x0),dot(p1,x1),dot(p2,x2),dot(p3,x3)));
+  }
+`;
+
+const coreGroup = new THREE.Group();
+scene.add(coreGroup);
+
+// --- STAR MESHES ---
+const starGeometry = new THREE.IcosahedronGeometry(4, 5);
+const starMaterial = new THREE.ShaderMaterial({
+  uniforms: { time: { value: 0 }, uCore: { value: COLORS.core } },
+  vertexShader: `uniform float time; varying vec3 vN; ${noiseFunctions} void main(){ vN = normalize(normal); float displacement = snoise(normal * 3.0 + time * 0.7) * 0.2; vec3 newPosition = position + normal * displacement; gl_Position = projectionMatrix * modelViewMatrix * vec4(newPosition, 1.0); }`,
+  fragmentShader: `uniform float time; uniform vec3 uCore; varying vec3 vN; ${noiseFunctions} void main(){ float pulse = pow(0.5 + 0.5*sin(time*2.15), 1.7); float fres = pow(1.0 - abs(dot(vN, vec3(0,0,1))), 3.0); float surfaceNoise = snoise(vN * 8.0 + time * 1.2); vec3 col = uCore * (0.55 + 2.3*fres) * (0.5 + 1.2*pulse) * (1.0 + 0.3 * surfaceNoise); gl_FragColor = vec4(col, 1.0); }`,
+  blending: THREE.AdditiveBlending, depthWrite: false
+});
+coreGroup.add(new THREE.Mesh(starGeometry, starMaterial));
+
+const shellGeometry = new THREE.IcosahedronGeometry(8, 5);
+const shellMaterial = new THREE.ShaderMaterial({
+  uniforms: { time: { value: 0 }, uShell: { value: COLORS.shell } },
+  vertexShader: `uniform float time; varying vec3 vN; varying vec2 vUv; ${noiseFunctions} void main(){ vN = normalize(normal); vUv = uv; float displacement = snoise(position * 1.5 + time * 0.4) * 0.8; vec3 newPosition = position + normal * displacement; gl_Position = projectionMatrix * modelViewMatrix * vec4(newPosition,1.0); }`,
+  fragmentShader: `uniform float time; uniform vec3 uShell; varying vec3 vN; varying vec2 vUv; ${noiseFunctions} void main(){ float fres = pow(1.0 - abs(dot(vN, vec3(0,0,1))), 0.6); float n = snoise(vec3(vUv*7.0 + vec2(time*0.22, 0.0), time*0.25)); float fil = smoothstep(0.55, 0.82, n) * pow(abs(vUv.y*2.0 - 1.0), 14.0); vec3 color = uShell * (0.08 + 1.7*fil + 0.6*fres); float alpha = clamp(0.06 + 0.5*fres + 0.55*fil, 0.0, 0.9); gl_FragColor = vec4(color, alpha); }`,
+  transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+});
+coreGroup.add(new THREE.Mesh(shellGeometry, shellMaterial));
+
+const ringGeom = new THREE.TorusGeometry(60, 2, 4, 128);
+const ringMat = new THREE.ShaderMaterial({
+  uniforms: { time: { value: 0 }, uRing: { value: COLORS.ring } },
+  vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `uniform float time; uniform vec3 uRing; varying vec2 vUv; ${noiseFunctions} void main() { float n1 = snoise(vec3(vUv.x * 8.0 - time * 0.1, vUv.y * 2.0, time * 0.15)); float n2 = snoise(vec3(vUv.x * 6.0 + time * 0.05, vUv.y * 3.0, time * 0.1)); float combinedNoise = smoothstep(0.3, 0.7, n1) * 0.6 + smoothstep(0.4, 0.6, n2) * 0.4; float opacity = pow(combinedNoise, 2.0) * 0.8; gl_FragColor = vec4(uRing * (0.5 + combinedNoise * 1.5), opacity); }`,
+  transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide
+});
+const ring1 = new THREE.Mesh(ringGeom, ringMat);
+ring1.rotation.x = Math.PI * 0.51;
+scene.add(ring1);
+const ring2 = ring1.clone();
+ring2.scale.set(0.8, 0.8, 0.8);
+ring2.rotation.y = Math.PI * 0.1;
+scene.add(ring2);
+
+// Particles & Prominences (Simplified setup from original)
+const particleCount = isLowPower ? 10000 : 20000;
+const diskGeom = new THREE.BufferGeometry();
+const diskPos = new Float32Array(particleCount*3), diskSeeds = new Float32Array(particleCount), diskBands = new Float32Array(particleCount);
+for(let i=0;i<particleCount;i++){
+  const r=10+Math.random()*35, th=Math.random()*Math.PI*2;
+  diskPos[i*3]=Math.cos(th)*r; diskPos[i*3+1]=(Math.random()-0.5)*4; diskPos[i*3+2]=Math.sin(th)*r;
+  diskSeeds[i]=Math.random()*1000; diskBands[i]=(r-10)/35;
+}
+diskGeom.setAttribute('position',new THREE.BufferAttribute(diskPos,3));
+diskGeom.setAttribute('aSeed',new THREE.BufferAttribute(diskSeeds,1));
+diskGeom.setAttribute('aBand',new THREE.BufferAttribute(diskBands,1));
+const diskMat = new THREE.ShaderMaterial({
+  uniforms:{uColorA:{value:COLORS.diskA},uColorB:{value:COLORS.diskB},time:{value:0}},
+  vertexShader:`uniform float time; attribute float aSeed; attribute float aBand; varying float vMix; varying float vAlpha; vec2 rot(vec2 p, float a){ float c=cos(a), s=sin(a); return vec2(c*p.x - s*p.y, s*p.x + c*p.y); } void main(){ vec3 p=position; float r=length(p.xz); float speed=(14.5/max(16.0,r*r)); float angle=-time*speed; vec2 xz=rot(p.xz, angle); float breathe=1.0+0.011*sin(time*0.8+aSeed); p.xz=xz*breathe; p.y*=(1.0+0.2*sin(time*1.4+aSeed*2.0+r*0.2)); vec4 mvp=modelViewMatrix*vec4(p,1.0); gl_Position=projectionMatrix*mvp; gl_PointSize=(45.0/-mvp.z)*(1.0-aBand); vMix=aBand; vAlpha=0.4+0.4*sin(time*3.0+aSeed); }`,
+  fragmentShader:`uniform vec3 uColorA; uniform vec3 uColorB; varying float vMix; varying float vAlpha; void main(){ if(length(gl_PointCoord-vec2(0.5))>0.5)discard; vec3 col=mix(uColorA,uColorB,vMix); gl_FragColor=vec4(col,vAlpha); }`,
+  transparent:true, blending:THREE.AdditiveBlending, depthWrite:false
+});
+scene.add(new THREE.Points(diskGeom, diskMat));
+
+const emberCount = isLowPower ? 1200 : 3000;
+const emberPos = new Float32Array(emberCount*3), emberSeeds = new Float32Array(emberCount*4);
+for(let i=0;i<emberCount;i++){emberPos.set([0,0,0],i*3); emberSeeds.set([Math.random(),0.1+Math.random()*0.9,Math.random()*10,0.5+Math.random()],i*4);}
+const emberGeom = new THREE.BufferGeometry(); emberGeom.setAttribute('position',new THREE.BufferAttribute(emberPos,3)); emberGeom.setAttribute('aSeed',new THREE.BufferAttribute(emberSeeds,4));
+const emberMat = new THREE.ShaderMaterial({
+  uniforms:{uEmberA:{value:COLORS.emberA},uEmberB:{value:COLORS.emberB},time:{value:0}},
+  vertexShader:`uniform float time; attribute vec4 aSeed; varying float vLife; void main() { float life = mod(time * aSeed.y * 0.3 + aSeed.x, 1.0); vec3 p = normalize(vec3(sin(aSeed.z * 1.2), cos(aSeed.z * 1.7), sin(aSeed.z * 1.1))) * (8.0 + life * 40.0); vec4 mvPosition = modelViewMatrix * vec4(p, 1.0); gl_PointSize = (100.0 / -mvPosition.z) * (1.0 - life) * aSeed.w; gl_Position = projectionMatrix * mvPosition; vLife = life; }`,
+  fragmentShader:`uniform vec3 uEmberA; uniform vec3 uEmberB; varying float vLife; void main() { if (length(gl_PointCoord - vec2(0.5)) > 0.5) discard; float opacity = pow(1.0 - vLife, 2.0); vec3 col = mix(uEmberA, uEmberB, vLife); gl_FragColor = vec4(col, opacity); }`,
+  transparent:true, blending:THREE.AdditiveBlending, depthWrite:false
+});
+scene.add(new THREE.Points(emberGeom, emberMat));
+
+// --- COMPOSER ---
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new AfterimagePass(isLowPower ? 0.86 : 0.90));
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), isLowPower ? 0.95 : 1.2, 0.8, 0.05);
+composer.addPass(bloomPass);
+const fxaaPass = new ShaderPass(FXAAShader);
+fxaaPass.material.uniforms['resolution'].value.x = 1 / (window.innerWidth * DPR);
+fxaaPass.material.uniforms['resolution'].value.y = 1 / (window.innerHeight * DPR);
+composer.addPass(fxaaPass);
+
+// --- 2. CAMERA + HAND TRACKING SETUP ---
+let handLandmarker = null;
+let webcamRunning = false;
+let predictionLoopRunning = false;
+let targetTheta = 0;
+let targetPhi = Math.PI / 2;
+let targetRadius = 80;
+let lastVideoTime = -1;
+let lastHandStatus = '';
+
+const video = document.getElementById('webcam');
+const loadingElement = document.getElementById('loading');
+const statusElement = document.getElementById('status');
+const retryButton = document.getElementById('retry-button');
+
+function setStatus(message) {
+  if (statusElement) statusElement.textContent = message;
+}
+
+function showStartupError(message) {
+  setStatus(message);
+  loadingElement.textContent = message;
+  loadingElement.style.display = 'block';
+  retryButton.style.display = 'block';
+  retryButton.disabled = false;
+}
+
+function stopCamera() {
+  webcamRunning = false;
+  predictionLoopRunning = false;
+  const stream = video.srcObject;
+  if (stream && typeof stream.getTracks === 'function') {
+    stream.getTracks().forEach(track => track.stop());
+  }
+  video.srcObject = null;
+}
+
+async function startWebcam() {
+  if (webcamRunning && video.srcObject) return;
+
+  if (!window.isSecureContext) {
+    throw new Error('Camera access needs a secure website (HTTPS). Open this project using its https:// link, not an ordinary http:// link or an unsupported local-file preview.');
+  }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('This Chrome page cannot access the camera. Check that camera permission is enabled and open the site over HTTPS.');
+  }
+
+  video.muted = true;
+  video.playsInline = true;
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: { ideal: 'user' },
+        width: { ideal: 640 },
+        height: { ideal: 480 }
+      }
+    });
+  } catch (firstError) {
+    // Some Android camera drivers reject the preferred constraints. Retry with defaults.
+    if (firstError && ['OverconstrainedError', 'ConstraintNotSatisfiedError'].includes(firstError.name)) {
+      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    } else {
+      throw firstError;
+    }
+  }
+
+  video.srcObject = stream;
+  try {
+    await video.play();
+  } catch (playError) {
+    stopCamera();
+    throw new Error('The camera was granted, but Chrome could not start its preview. Tap Retry and check Chrome camera permission. ' + playError.message);
+  }
+  webcamRunning = true;
+}
+
+async function createHandLandmarker() {
+  setStatus('Camera connected. Loading the hand-tracking model…');
+  const vision = await FilesetResolver.forVisionTasks(
+    'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm'
+  );
+  const commonOptions = {
+    runningMode: 'VIDEO',
+    numHands: 1,
+    minHandDetectionConfidence: 0.55,
+    minHandPresenceConfidence: 0.55,
+    minTrackingConfidence: 0.55
+  };
+
+  // Try GPU first for speed; fall back to CPU for Android devices with GPU delegate issues.
+  try {
+    handLandmarker = await HandLandmarker.createFromOptions(vision, {
+      ...commonOptions,
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        delegate: 'GPU'
+      }
+    });
+  } catch (gpuError) {
+    console.warn('MediaPipe GPU delegate failed; retrying with CPU.', gpuError);
+    if (handLandmarker && typeof handLandmarker.close === 'function') {
+      try { handLandmarker.close(); } catch (_) {}
+    }
+    handLandmarker = await HandLandmarker.createFromOptions(vision, {
+      ...commonOptions,
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        delegate: 'CPU'
+      }
+    });
+  }
+}
+
+function predictWebcam() {
+  if (!webcamRunning || !handLandmarker) {
+    predictionLoopRunning = false;
+    return;
+  }
+
+  try {
+    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.currentTime !== lastVideoTime) {
+      lastVideoTime = video.currentTime;
+      const results = handLandmarker.detectForVideo(video, performance.now());
+
+      if (results && results.landmarks && results.landmarks.length > 0) {
+        const landmarks = results.landmarks[0];
+        const handX = landmarks[9].x;
+        const handY = landmarks[9].y;
+
+        // Horizontal and vertical hand position control the viewing angle.
+        targetTheta = (1 - handX) * Math.PI * 4;
+        targetPhi = Math.max(0.1, Math.min(Math.PI - 0.1, handY * Math.PI));
+
+        // Pinching thumb and index finger moves the camera closer.
+        const thumbTip = landmarks[4];
+        const indexTip = landmarks[8];
+        const distance = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
+        const targetZ = THREE.MathUtils.mapLinear(distance, 0.03, 0.3, 30, 180);
+        targetRadius = THREE.MathUtils.clamp(targetZ, 30, 200);
+
+        if (lastHandStatus !== 'detected') {
+          setStatus('Hand detected ✓ Move your hand to rotate · Pinch thumb and index finger to zoom');
+          lastHandStatus = 'detected';
+        }
+      } else if (lastHandStatus !== 'not-detected') {
+        setStatus('Camera is on. Show one hand clearly in the camera preview.');
+        lastHandStatus = 'not-detected';
+      }
+    }
+  } catch (error) {
+    console.error('Hand detection error:', error);
+    setStatus('Camera is on, but hand tracking encountered an error. Reload the page to retry.');
+    predictionLoopRunning = false;
+    return;
+  }
+
+  window.requestAnimationFrame(predictWebcam);
+}
+
+async function startApp() {
+  retryButton.disabled = true;
+  retryButton.style.display = 'none';
+  loadingElement.textContent = 'Requesting camera permission…';
+  loadingElement.style.display = 'block';
+  setStatus('Requesting camera permission…');
+
+  try {
+    await startWebcam();
+    setStatus('Camera connected. Loading hand tracking…');
+    loadingElement.textContent = 'Camera connected. Loading hand tracking…';
+    await createHandLandmarker();
+
+    loadingElement.style.display = 'none';
+    retryButton.style.display = 'none';
+    setStatus('Show one hand in the camera preview. Move to rotate · Pinch to zoom');
+    lastHandStatus = 'not-detected';
+    if (!predictionLoopRunning) {
+      predictionLoopRunning = true;
+      window.requestAnimationFrame(predictWebcam);
+    }
+  } catch (error) {
+    console.error('Camera / hand-tracking startup failed:', error);
+    const name = error && error.name ? error.name : 'Error';
+    let message = error && error.message ? error.message : 'Unknown startup error.';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      message = 'Camera permission was denied. In Android Settings, allow Camera for Chrome, then open this page again and tap Retry.';
+    } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      message = 'No camera was found or the camera is unavailable. Close other camera apps and tap Retry.';
+    } else if (name === 'NotReadableError' || name === 'TrackStartError') {
+      message = 'The camera is busy or could not start. Close other apps using the camera, then tap Retry.';
+    }
+    showStartupError(message);
+  }
+}
+
+retryButton.addEventListener('click', () => {
+  startApp();
+});
+
+// Start the camera automatically; the Retry button remains available if permission or startup fails.
+startApp();
+
+window.addEventListener('pagehide', () => {
+  stopCamera();
+  if (handLandmarker && typeof handLandmarker.close === 'function') {
+    try { handLandmarker.close(); } catch (_) {}
+  }
+});
+
+// --- 3. ANIMATION LOOP ---
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  
+  const delta = clock.getDelta();
+  const time = clock.getElapsedTime();
+  
+  // Update Uniforms
+  starMaterial.uniforms.time.value = time;
+  shellMaterial.uniforms.time.value = time;
+  diskMat.uniforms.time.value = time;
+  emberMat.uniforms.time.value = time;
+  ringMat.uniforms.time.value = time;
+  
+  const pulse = 0.5 + 0.5 * Math.sin(time * 2.15);
+  bloomPass.strength = 0.8 + 0.4 * pulse;
+
+  coreGroup.rotation.y += delta * 0.05; // Base slow rotation
+  
+  // --- HAND CONTROL CAMERA UPDATE ---
+  // Smoothly interpolate current values to target values (Lerp)
+  // Theta (Horizontal), Phi (Vertical), Radius (Zoom)
+  camTheta += (targetTheta - camTheta) * 0.05;
+  camPhi += (targetPhi - camPhi) * 0.05;
+  camRadius += (targetRadius - camRadius) * 0.1;
+
+  // Convert Spherical to Cartesian Coordinates
+  camera.position.x = camRadius * Math.sin(camPhi) * Math.cos(camTheta);
+  camera.position.y = camRadius * Math.cos(camPhi);
+  camera.position.z = camRadius * Math.sin(camPhi) * Math.sin(camTheta);
+  
+  camera.lookAt(0, 0, 0);
+
+  composer.render();
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+  fxaaPass.material.uniforms['resolution'].value.x = 1 / (window.innerWidth * DPR);
+  fxaaPass.material.uniforms['resolution'].value.y = 1 / (window.innerHeight * DPR);
+});
+window.addEventListener('orientationchange', () => {
+  window.setTimeout(() => window.dispatchEvent(new Event('resize')), 250);
+});
+
+animate();
+
+</script>
+</body>
+</html>
